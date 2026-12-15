@@ -1,33 +1,15 @@
-# MineHost GitHub
+# MineHost Survival SMP
 
-Full-stack Minecraft Java (PaperMC) + Bedrock (GeyserMC & Floodgate) server control panel, Performance Optimizer, Friends RBAC, and Android APK Builder powered by GitHub Actions, React 19, TypeScript, Express, and Firebase.
+Automated Minecraft Java (PaperMC) server repository generated and managed by **MineHost GitHub**.
 
-## Included Features
+## Server Specifications
+- **Software**: PaperMC 1.21.4
+- **Memory Target**: 6144 MB (within Ubuntu GitHub-hosted runner limits)
+- **Max Players**: 10
+- **Authentication Mode**: Cracked Java Enabled (`online-mode=false`)
+- **Bedrock Crossplay**: GeyserMC (UDP 19132) + Floodgate
+- **Max Session Runtime**: 330 minutes (strictly under GitHub Actions' 6-hour hard job cap)
 
-- **Server Control Dashboard**: Start, stop, and restart PaperMC GitHub Actions sessions (respecting GitHub's 6-hour limit) with live Warden NXS + Pinggy WebRTC Zero-VPN endpoints and real-time countdown timers.
-- **Advanced Performance Optimizer**: Real live telemetry (TPS, MSPT, CPU, RAM/GC, Disk I/O, Network latency/jitter/loss), Smart Lag Detection with backup-first 1-click fixes, Paper/Spigot/Bukkit YAML generators, Spark profiler support, and automatic 12GB Aikar G1GC flags.
-- **Friends & Access (Firebase RBAC)**: Main Admin role + friend invitations, live shared server IP sync, and permission-based Start/Restart request workflow.
-- **Installable PWA & Android APK Builder**: Installable Progressive Web App plus automated GitHub Actions `.apk` compiler (`MineHost-App.apk`).
-- **Complete Web App GitHub Publisher**: Atomic 1-click upload of the entire web application source code and deployment configs (`Dockerfile`, `render.yaml`, CI workflow) to your connected GitHub repository.
-
-## Quick Start (Local)
-
-```bash
-cp .env.example .env
-# Fill in GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, and APP_URL=http://localhost:3000
-npm install
-npm run dev
-```
-
-## Production Build & Tests
-
-```bash
-npm run lint
-npm test
-npm run build
-NODE_ENV=production npm start
-```
-
-## Production Hosting
-
-Because MineHost GitHub includes an Express backend (`server.ts`) for server-side GitHub OAuth, authenticated GitHub API requests, and live TCP/DNS network probes, deploy it to a Node.js/Docker host (**Render**, **Railway**, or **Google Cloud Run**). See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for step-by-step instructions.
+## Important Limits & Networking
+- **Not Permanent Hosting**: GitHub Actions runners terminate after a maximum of 6 hours per job. Restart a new session from MineHost GitHub when needed.
+- **Public Networking**: GitHub Actions runners do **not** expose public inbound TCP 25565 or UDP 19132 ports directly. MineHost defaults to **Pinggy (Zero-Setup, Zero-VPN, Zero-Card)** which auto-opens public UDP + TCP tunnels with no account or secrets needed (optional alternatives: Tailscale or playit.gg).
