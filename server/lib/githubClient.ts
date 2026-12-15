@@ -395,13 +395,32 @@ export class GitHubClient {
     }
 
     // Advance branch ref without force-push
-    await this.requestJson(token, `/repos/${owner}/${repo}/git/refs/heads/${encodedBranch}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        sha: createdCommit.sha,
-        force: false,
-      }),
-    });
+    try {
+      await this.requestJson(token, `/repos/${owner}/${repo}/git/refs/heads/${encodedBranch}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sha: createdCommit.sha,
+          force: false,
+        }),
+      });
+    } catch (err) {
+      if (err instanceof GitHubApiError) {
+        const lower = err.message.toLowerCase();
+        if (lower.includes('workflow')) {
+          throw new GitHubApiError(
+            'GitHub rejected updating workflow files because your token lacks the "workflow" permission. Disconnect GitHub and reconnect to grant repo + workflow scopes.',
+            err.statusCode,
+          );
+        }
+        if (lower.includes('not a fast forward')) {
+          throw new GitHubApiError(
+            'The repository updated while uploading (for example from a live server run). Please click the button once more to retry cleanly.',
+            409,
+          );
+        }
+      }
+      throw err;
+    }
 
     const repoUrl = `https://github.com/${owner}/${repo}`;
     const commitUrl = createdCommit.html_url || `${repoUrl}/commit/${createdCommit.sha}`;
@@ -436,15 +455,13 @@ export class GitHubClient {
     const owner = validateRepoSegment(ownerRaw, 'owner');
     const repo = validateRepoSegment(repoRaw, 'repository');
     const wf = validateRepoSegment(workflowFile, 'workflow file');
+    const payload = Object.keys(inputs).length > 0 ? { ref, inputs } : { ref };
     await this.requestJson(
       token,
       `/repos/${owner}/${repo}/actions/workflows/${wf}/dispatches`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          ref,
-          inputs,
-        }),
+        body: JSON.stringify(payload),
       },
     );
   }
@@ -693,5 +710,34 @@ export class GitHubClient {
       lines: allLines.slice(-400),
       note: `Extracted ${allLines.length} lines from GitHub Actions run #${runId}.`,
     };
+  }
+
+  public async getReleaseByTag(
+    token: string,
+    ownerRaw: string,
+    repoRaw: string,
+    tagRaw: string,
+  ): Promise<{ htmlUrl: string; apkDownloadUrl: string | null; apkSizeBytes: number | null } | null> {
+    const owner = validateRepoSegment(ownerRaw, 'owner');
+    const repo = validateRepoSegment(repoRaw, 'repository');
+    const tag = validateRepoSegment(tagRaw, 'release tag');
+
+    try {
+      const rel = await this.requestJson<{
+        html_url?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+      }>(token, `/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`);
+      const apkAsset = (rel.assets ?? []).find((a) => (a.name || '').toLowerCase().endsWith('.apk'));
+      return {
+        htmlUrl: rel.html_url || `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(tag)}`,
+        apkDownloadUrl: apkAsset?.browser_download_url || null,
+        apkSizeBytes: typeof apkAsset?.size === 'number' ? apkAsset.size : null,
+      };
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.statusCode === 404) {
+        return null;
+      }
+      throw err;
+    }
   }
 }

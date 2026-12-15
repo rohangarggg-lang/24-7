@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSharedServerSnapshot,
+  canFriendControlServer,
   emailToMemberKey,
+  getFriendPermissionLabel,
   hasSharedServerChanged,
   isMainAdminEmail,
+  resolveAppAccessState,
+  validateAccessRequestInput,
   validateFriendInviteInput,
 } from './accessControl';
 import type { MineHostServerConfig, ServerStatusResponse } from '../types/minehost';
@@ -119,4 +123,63 @@ test('buildSharedServerSnapshot extracts live Tailscale IP without leaking secre
     statusData: { ...statusOnline, serverStatus: 'offline', liveConnection: null },
   });
   assert.equal(hasSharedServerChanged(snap1, snap2), true);
+});
+
+test('validateAccessRequestInput enforces player name, minecraft ID, and email key rules', () => {
+  const emptyName = validateAccessRequestInput({
+    email: 'player1@gmail.com',
+    playerName: '   ',
+    minecraftId: 'Rohan_MC',
+  });
+  assert.equal(emptyName.valid, false);
+
+  const validReq = validateAccessRequestInput({
+    email: 'Player.One@Gmail.com',
+    playerName: '  Rohan  ',
+    minecraftId: '  Rohan_MC  ',
+    note: 'Bhai server access de de',
+  });
+  assert.equal(validReq.valid, true);
+  assert.equal(validReq.normalized?.id, 'player__dot__one__at__gmail__dot__com');
+  assert.equal(validReq.normalized?.playerName, 'Rohan');
+  assert.equal(validReq.normalized?.minecraftId, 'Rohan_MC');
+});
+
+test('resolveAppAccessState gates signed-out users to Google login and routes Main Admin vs Friend cleanly', () => {
+  assert.equal(
+    resolveAppAccessState({ authLoading: true, isSignedIn: false, email: null, emailVerified: false }),
+    'loading',
+  );
+  assert.equal(
+    resolveAppAccessState({ authLoading: false, isSignedIn: false, email: null, emailVerified: false }),
+    'auth_gate',
+  );
+  assert.equal(
+    resolveAppAccessState({
+      authLoading: false,
+      isSignedIn: true,
+      email: 'gargrinki2185@gmail.com',
+      emailVerified: true,
+    }),
+    'main_admin',
+  );
+  assert.equal(
+    resolveAppAccessState({
+      authLoading: false,
+      isSignedIn: true,
+      email: 'friend.player@gmail.com',
+      emailVerified: true,
+    }),
+    'friend_portal',
+  );
+});
+
+test('canFriendControlServer allows Start/Stop only for active OPERATOR and ADMIN friends', () => {
+  assert.equal(canFriendControlServer('OPERATOR', 'active'), true);
+  assert.equal(canFriendControlServer('ADMIN', 'active'), true);
+  assert.equal(canFriendControlServer('PLAYER', 'active'), false);
+  assert.equal(canFriendControlServer('OPERATOR', 'revoked'), false);
+  assert.equal(canFriendControlServer(null, 'active'), false);
+  assert.equal(getFriendPermissionLabel('OPERATOR'), 'Start & Stop Server');
+  assert.equal(getFriendPermissionLabel('PLAYER'), 'View IP Only');
 });

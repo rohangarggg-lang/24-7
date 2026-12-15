@@ -7,8 +7,9 @@ export const MAIN_ADMIN_EMAILS = [
 
 export type FriendRole = 'ADMIN' | 'OPERATOR' | 'PLAYER';
 export type FriendStatus = 'active' | 'revoked';
-export type ServerRequestAction = 'start' | 'restart';
+export type ServerRequestAction = 'start' | 'stop' | 'restart';
 export type ServerRequestStatus = 'pending' | 'completed' | 'dismissed';
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
 
 export interface FriendMemberRecord {
   id: string;
@@ -53,6 +54,18 @@ export interface ServerActionRequestRecord {
   updatedAtMs: number | null;
 }
 
+export interface AccessRequestRecord {
+  id: string;
+  requesterUid: string;
+  email: string;
+  playerName: string;
+  minecraftId: string;
+  note: string;
+  status: AccessRequestStatus;
+  createdAtMs: number | null;
+  updatedAtMs: number | null;
+}
+
 const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 const BASIC_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
 
@@ -60,6 +73,40 @@ export function isMainAdminEmail(email: string | null | undefined): boolean {
   if (!email) return false;
   const normalized = email.trim().toLowerCase();
   return (MAIN_ADMIN_EMAILS as readonly string[]).includes(normalized);
+}
+
+export type AppAccessView = 'loading' | 'auth_gate' | 'main_admin' | 'friend_portal';
+
+export function resolveAppAccessState(params: {
+  authLoading: boolean;
+  isSignedIn: boolean;
+  email: string | null | undefined;
+  emailVerified: boolean;
+}): AppAccessView {
+  if (params.authLoading) return 'loading';
+  if (!params.isSignedIn || !params.email) return 'auth_gate';
+  if (params.emailVerified && isMainAdminEmail(params.email)) return 'main_admin';
+  return 'friend_portal';
+}
+
+export function canFriendControlServer(
+  role: FriendRole | null | undefined,
+  status: FriendStatus | null | undefined,
+): boolean {
+  if (status !== 'active') return false;
+  return role === 'OPERATOR' || role === 'ADMIN';
+}
+
+export function getFriendPermissionLabel(role: FriendRole): string {
+  switch (role) {
+    case 'OPERATOR':
+      return 'Start & Stop Server';
+    case 'ADMIN':
+      return 'Co-Admin (Full Start/Stop)';
+    case 'PLAYER':
+    default:
+      return 'View IP Only';
+  }
 }
 
 /**
@@ -131,6 +178,54 @@ export function validateFriendInviteInput(input: {
       email,
       displayName,
       role,
+      note,
+    },
+  };
+}
+
+export interface AccessRequestValidationResult {
+  valid: boolean;
+  error?: string;
+  normalized?: {
+    id: string;
+    email: string;
+    playerName: string;
+    minecraftId: string;
+    note: string;
+  };
+}
+
+export function validateAccessRequestInput(input: {
+  email: string;
+  playerName: string;
+  minecraftId?: string;
+  note?: string;
+}): AccessRequestValidationResult {
+  const email = input.email.trim().toLowerCase();
+  const playerName = input.playerName.trim();
+  const minecraftId = (input.minecraftId ?? '').trim().slice(0, 64);
+  const note = (input.note ?? '').trim().slice(0, 160);
+
+  if (!email || !BASIC_EMAIL_REGEX.test(email) || email.length > 160) {
+    return { valid: false, error: 'Please sign in with a valid Google account first.' };
+  }
+
+  const id = emailToMemberKey(email);
+  if (id.length < 3 || id.length > 128 || !VALID_ID_REGEX.test(id)) {
+    return { valid: false, error: 'Account email contains unsupported characters.' };
+  }
+
+  if (playerName.length < 1 || playerName.length > 64) {
+    return { valid: false, error: 'Please enter your Name (1–64 characters).' };
+  }
+
+  return {
+    valid: true,
+    normalized: {
+      id,
+      email,
+      playerName,
+      minecraftId,
       note,
     },
   };

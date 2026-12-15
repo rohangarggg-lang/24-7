@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Bell,
+  BellRing,
   Check,
-  CheckCircle2,
+  Clock,
   Copy,
+  Gamepad2,
   LogIn,
   LogOut,
   Play,
@@ -13,14 +15,20 @@ import {
   Shield,
   ShieldAlert,
   Smartphone,
+  Square,
   Trash2,
   UserCheck,
   UserPlus,
   Users,
   UserX,
+  XCircle,
 } from 'lucide-react';
 import {
+  canFriendControlServer,
+  getFriendPermissionLabel,
+  validateAccessRequestInput,
   validateFriendInviteInput,
+  type AccessRequestRecord,
   type FriendMemberRecord,
   type FriendRole,
   type ServerActionRequestRecord,
@@ -38,6 +46,8 @@ interface FriendsAccessPageProps {
   isMainAdmin: boolean;
   myMembership: FriendMemberRecord | null;
   friends: FriendMemberRecord[];
+  accessRequests: AccessRequestRecord[];
+  myAccessRequest: AccessRequestRecord | null;
   sharedServer: SharedServerSnapshot | null;
   serverRequests: ServerActionRequestRecord[];
   syncingShared: boolean;
@@ -45,6 +55,8 @@ interface FriendsAccessPageProps {
   selectedRepo: GitHubRepoSummary | null;
   serverName: string;
   canQuickStartServer: boolean;
+  notificationPermission: NotificationPermission | 'unsupported';
+  onRequestNotificationPermission: () => void;
   onConnectGitHub: () => void;
   onNotify?: (notice: { type: 'success' | 'error' | 'info'; message: string }) => void;
   onSignInGoogle: () => Promise<void>;
@@ -56,6 +68,15 @@ interface FriendsAccessPageProps {
     role: FriendRole;
     note: string;
   }) => Promise<void>;
+  onSubmitAccessRequest: (params: {
+    id: string;
+    email: string;
+    playerName: string;
+    minecraftId: string;
+    note: string;
+  }) => Promise<void>;
+  onApproveAccessRequest: (request: AccessRequestRecord, role: FriendRole) => Promise<void>;
+  onRejectAccessRequest: (requestId: string) => Promise<void>;
   onChangeFriendRole: (memberId: string, role: FriendRole) => Promise<void>;
   onToggleFriendStatus: (memberId: string, nextStatus: 'active' | 'revoked') => Promise<void>;
   onRemoveFriend: (memberId: string) => Promise<void>;
@@ -63,12 +84,16 @@ interface FriendsAccessPageProps {
   onSendServerRequest: (action: ServerRequestAction, message: string) => Promise<void>;
   onResolveServerRequest: (requestId: string, status: 'completed' | 'dismissed') => Promise<void>;
   onQuickStartServer: () => void;
+  onQuickStopServer: () => void;
+  onQuickRestartServer: () => void;
+  autoExecuteOperatorActions: boolean;
+  onToggleAutoExecuteOperatorActions: (enabled: boolean) => void;
 }
 
 const ROLE_LABELS: Record<FriendRole, string> = {
-  PLAYER: 'Player (View & Copy IP)',
-  OPERATOR: 'Operator (Co-Manager)',
-  ADMIN: 'Co-Admin (Trusted)',
+  OPERATOR: 'Start & Stop Server (Operator)',
+  PLAYER: 'View IP Only (Player)',
+  ADMIN: 'Co-Admin (Full Start/Stop)',
 };
 
 export function FriendsAccessPage({
@@ -78,6 +103,8 @@ export function FriendsAccessPage({
   isMainAdmin,
   myMembership,
   friends,
+  accessRequests,
+  myAccessRequest,
   sharedServer,
   serverRequests,
   syncingShared,
@@ -85,11 +112,16 @@ export function FriendsAccessPage({
   selectedRepo,
   serverName,
   canQuickStartServer,
+  notificationPermission,
+  onRequestNotificationPermission,
   onConnectGitHub,
   onNotify,
   onSignInGoogle,
   onSignOutGoogle,
   onAddFriend,
+  onSubmitAccessRequest,
+  onApproveAccessRequest,
+  onRejectAccessRequest,
   onChangeFriendRole,
   onToggleFriendStatus,
   onRemoveFriend,
@@ -97,10 +129,14 @@ export function FriendsAccessPage({
   onSendServerRequest,
   onResolveServerRequest,
   onQuickStartServer,
+  onQuickStopServer,
+  onQuickRestartServer,
+  autoExecuteOperatorActions,
+  onToggleAutoExecuteOperatorActions,
 }: FriendsAccessPageProps) {
   const [friendName, setFriendName] = useState('');
   const [friendEmail, setFriendEmail] = useState('');
-  const [friendRole, setFriendRole] = useState<FriendRole>('PLAYER');
+  const [friendRole, setFriendRole] = useState<FriendRole>('OPERATOR');
   const [friendNote, setFriendNote] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [submittingFriend, setSubmittingFriend] = useState(false);
@@ -109,8 +145,32 @@ export function FriendsAccessPage({
   const [pingNote, setPingNote] = useState('');
   const [sendingPing, setSendingPing] = useState(false);
 
+  // Friend self-request form state (Name + Minecraft Player ID)
+  const [reqPlayerName, setReqPlayerName] = useState('');
+  const [reqMinecraftId, setReqMinecraftId] = useState('');
+  const [reqNote, setReqNote] = useState('');
+  const [reqFormError, setReqFormError] = useState<string | null>(null);
+  const [submittingAccessReq, setSubmittingAccessReq] = useState(false);
+  const [editingSentRequest, setEditingSentRequest] = useState(false);
+
+  // Main Admin approval state per incoming request
+  const [requestRoles, setRequestRoles] = useState<Record<string, FriendRole>>({});
+  const [busyAccessReqId, setBusyAccessReqId] = useState<string | null>(null);
+
   const isApprovedFriend = !isMainAdmin && myMembership?.status === 'active';
   const isRevokedFriend = !isMainAdmin && myMembership?.status === 'revoked';
+  const isFriendUser = Boolean(firebaseUser && !isMainAdmin);
+
+  useEffect(() => {
+    if (!firebaseUser || isMainAdmin) return;
+    if (myAccessRequest) {
+      setReqPlayerName((prev) => prev || myAccessRequest.playerName);
+      setReqMinecraftId((prev) => prev || myAccessRequest.minecraftId);
+      setReqNote((prev) => prev || myAccessRequest.note);
+    } else if (firebaseUser.displayName) {
+      setReqPlayerName((prev) => prev || firebaseUser.displayName || '');
+    }
+  }, [firebaseUser, isMainAdmin, myAccessRequest]);
 
   const copyText = async (key: string, value: string) => {
     if (!value) return;
@@ -184,17 +244,71 @@ export function FriendsAccessPage({
   const handlePingAdmin = async (action: ServerRequestAction) => {
     setSendingPing(true);
     try {
-      await onSendServerRequest(
-        action,
-        pingNote.trim() || (action === 'start' ? 'Please start the Minecraft server!' : 'Please restart the server!'),
-      );
+      const defaultMsg =
+        action === 'start'
+          ? 'Requested to START the Minecraft server'
+          : action === 'stop'
+          ? 'Requested to STOP the Minecraft server'
+          : 'Requested to RESTART the Minecraft server';
+      await onSendServerRequest(action, pingNote.trim() || defaultMsg);
       setPingNote('');
     } finally {
       setSendingPing(false);
     }
   };
 
+  const handleAccessRequestSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReqFormError(null);
+    if (!firebaseUser?.email) {
+      setReqFormError('Please sign in with Google first.');
+      return;
+    }
+
+    const check = validateAccessRequestInput({
+      email: firebaseUser.email,
+      playerName: reqPlayerName,
+      minecraftId: reqMinecraftId,
+      note: reqNote,
+    });
+
+    if (!check.valid || !check.normalized) {
+      setReqFormError(check.error || 'Please enter your Name and Minecraft ID.');
+      return;
+    }
+
+    setSubmittingAccessReq(true);
+    try {
+      await onSubmitAccessRequest(check.normalized);
+      setEditingSentRequest(false);
+    } catch (err) {
+      setReqFormError(err instanceof Error ? err.message : 'Unable to send access request.');
+    } finally {
+      setSubmittingAccessReq(false);
+    }
+  };
+
+  const handleApproveReq = async (req: AccessRequestRecord) => {
+    setBusyAccessReqId(req.id);
+    try {
+      const selectedRole = requestRoles[req.id] ?? 'OPERATOR';
+      await onApproveAccessRequest(req, selectedRole);
+    } finally {
+      setBusyAccessReqId(null);
+    }
+  };
+
+  const handleRejectReq = async (requestId: string) => {
+    setBusyAccessReqId(requestId);
+    try {
+      await onRejectAccessRequest(requestId);
+    } finally {
+      setBusyAccessReqId(null);
+    }
+  };
+
   const pendingRequests = serverRequests.filter((r) => r.status === 'pending');
+  const pendingAccessRequests = accessRequests.filter((r) => r.status === 'pending');
 
   return (
     <div className="space-y-6">
@@ -213,12 +327,14 @@ export function FriendsAccessPage({
                   ? 'Main Admin Access Center'
                   : isApprovedFriend
                   ? 'Friend Server Portal'
-                  : 'Sign In for Server Access'}
+                  : 'Join Server — No GitHub Needed'}
               </h1>
               <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
                 {isMainAdmin
-                  ? 'You are the Main Admin. Add friends by Gmail, control who sees live Bedrock/Java IP, and revoke access anytime.'
-                  : 'Sign in with Google. Only accounts approved by the Main Admin can view the live Minecraft IP and request server start.'}
+                  ? 'You are the Main Admin (Operator). Incoming friend access requests notify you live here — tap Allow or Deny in 1 click.'
+                  : isApprovedFriend
+                  ? 'You are approved by the Main Admin. Copy the live IP & Port below or ping the admin to start the server.'
+                  : 'Sign in with Google, enter your Name & Minecraft Player ID, and send a request. Once the Main Admin allows you, the live server IP unlocks immediately.'}
               </p>
             </div>
           </div>
@@ -268,7 +384,7 @@ export function FriendsAccessPage({
                       </span>
                     ) : isApprovedFriend ? (
                       <span className="px-2 py-0.5 rounded-md bg-blue-500/15 border border-blue-500/30 text-blue-300 text-[11px] font-semibold">
-                        {myMembership.role}
+                        {getFriendPermissionLabel(myMembership.role)}
                       </span>
                     ) : (
                       <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold">
@@ -327,18 +443,159 @@ export function FriendsAccessPage({
         </div>
       </section>
 
-      {/* REAL ANDROID APK BUILDER CARD */}
-      <AndroidApkBuilderCard
-        githubConnected={githubConnected}
-        selectedRepo={selectedRepo}
-        defaultAppName={serverName}
-        onConnectGitHub={onConnectGitHub}
-        onNotify={onNotify}
-      />
+      {/* REAL ANDROID APK BUILDER CARD — Hidden from non-admin friends so they never see GitHub UI */}
+      {!isFriendUser && (
+        <AndroidApkBuilderCard
+          githubConnected={githubConnected}
+          selectedRepo={selectedRepo}
+          defaultAppName={serverName}
+          onConnectGitHub={onConnectGitHub}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* MAIN ADMIN SECTION */}
       {firebaseUser && isMainAdmin && (
         <div className="space-y-6">
+          {/* INCOMING ACCESS REQUESTS INBOX (LIVE NOTIFICATIONS) */}
+          <section
+            className={`rounded-2xl border p-5 space-y-4 ${
+              pendingAccessRequests.length > 0
+                ? 'bg-amber-500/[0.06] border-amber-500/40'
+                : 'bg-[#111827] border-slate-800'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                    pendingAccessRequests.length > 0
+                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <BellRing className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-bold text-white">
+                      Incoming Access Requests ({pendingAccessRequests.length})
+                    </h2>
+                    {pendingAccessRequests.length > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-400 text-slate-950 text-[11px] font-bold">
+                        Action Needed
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    When friends sign in and enter their Name &amp; Minecraft Player ID, their live request appears here for you to Allow or Deny.
+                  </p>
+                </div>
+              </div>
+
+              {notificationPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={onRequestNotificationPermission}
+                  disabled={notificationPermission === 'granted'}
+                  className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors ${
+                    notificationPermission === 'granted'
+                      ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 cursor-default'
+                      : 'bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white cursor-pointer'
+                  }`}
+                >
+                  <Bell className="w-3.5 h-3.5" />
+                  <span>
+                    {notificationPermission === 'granted'
+                      ? 'Live Alerts Active'
+                      : notificationPermission === 'denied'
+                      ? 'Alerts Blocked in Browser'
+                      : 'Enable Push Alerts'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {pendingAccessRequests.length === 0 ? (
+              <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-5 text-center text-xs text-slate-400">
+                No pending access requests right now. Share your app link with friends — once they enter their Name &amp; Minecraft ID, you’ll get a live notification here.
+              </div>
+            ) : (
+              <ul className="space-y-3">
+                {pendingAccessRequests.map((req) => {
+                  const busy = busyAccessReqId === req.id;
+                  const roleValue = requestRoles[req.id] ?? 'OPERATOR';
+                  return (
+                    <li
+                      key={req.id}
+                      className="rounded-xl bg-[#0B0F17] border border-amber-500/30 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5"
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-white">{req.playerName}</span>
+                          {req.minecraftId && (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[11px] font-semibold inline-flex items-center gap-1">
+                              <Gamepad2 className="w-3 h-3" />
+                              <span>ID: {req.minecraftId}</span>
+                            </span>
+                          )}
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[11px] font-semibold">
+                            Pending
+                          </span>
+                        </div>
+                        <p className="text-xs font-mono text-slate-400 truncate">{req.email}</p>
+                        {req.note && (
+                          <p className="text-xs text-slate-300 bg-slate-900/80 border border-slate-800 rounded-lg px-2.5 py-1.5 inline-block">
+                            “{req.note}”
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
+                        <select
+                          aria-label={`Select permission for ${req.playerName}`}
+                          value={roleValue}
+                          disabled={busy}
+                          onChange={(e) =>
+                            setRequestRoles((prev) => ({
+                              ...prev,
+                              [req.id]: e.target.value as FriendRole,
+                            }))
+                          }
+                          className="min-h-[40px] px-2.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-slate-200"
+                        >
+                          <option value="OPERATOR">Start &amp; Stop</option>
+                          <option value="PLAYER">View IP Only</option>
+                          <option value="ADMIN">Co-Admin</option>
+                        </select>
+
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleApproveReq(req)}
+                          className="min-h-[40px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>{busy ? 'Allowing...' : 'Allow'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRejectReq(req.id)}
+                          className="min-h-[40px] px-3 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 disabled:opacity-60 text-red-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Deny</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Add Friend Form */}
             <section className="lg:col-span-5 rounded-2xl bg-[#111827] border border-slate-800 p-5 space-y-4">
@@ -478,14 +735,14 @@ export function FriendsAccessPage({
 
                         <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
                           <select
-                            aria-label={`Change role for ${member.displayName}`}
+                            aria-label={`Change permission for ${member.displayName}`}
                             value={member.role}
                             disabled={busy}
                             onChange={(e) => void handleRoleUpdate(member.id, e.target.value as FriendRole)}
                             className="min-h-[38px] px-2.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-slate-200"
                           >
-                            <option value="PLAYER">Player</option>
-                            <option value="OPERATOR">Operator</option>
+                            <option value="OPERATOR">Start &amp; Stop</option>
+                            <option value="PLAYER">View IP Only</option>
                             <option value="ADMIN">Co-Admin</option>
                           </select>
 
@@ -583,22 +840,31 @@ export function FriendsAccessPage({
             </section>
 
             <section className="lg:col-span-6 rounded-2xl bg-[#111827] border border-slate-800 p-5 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
                   <Bell className="w-4 h-4 text-amber-400" />
                   <h2 className="text-base font-bold text-white">
-                    Friend Start Pings ({pendingRequests.length})
+                    Friend Start / Stop Activity ({pendingRequests.length})
                   </h2>
                 </div>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoExecuteOperatorActions}
+                    onChange={(e) => onToggleAutoExecuteOperatorActions(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-emerald-500"
+                  />
+                  <span>Auto-run approved Start/Stop</span>
+                </label>
               </div>
 
               {serverRequests.length === 0 ? (
                 <div className="p-6 rounded-xl bg-[#0B0F17] border border-slate-800 text-center text-xs text-slate-500">
-                  When a friend taps “Ask Main Admin to Start Server” in their app, it appears here live.
+                  When a friend taps Start, Stop, or Restart in their app, you’ll see their name &amp; action live right here.
                 </div>
               ) : (
-                <ul className="space-y-2.5 max-h-[260px] overflow-y-auto pr-1">
-                  {serverRequests.slice(0, 8).map((req) => (
+                <ul className="space-y-2.5 max-h-[280px] overflow-y-auto pr-1">
+                  {serverRequests.slice(0, 10).map((req) => (
                     <li
                       key={req.id}
                       className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
@@ -606,7 +872,15 @@ export function FriendsAccessPage({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-xs font-semibold text-white">{req.requesterName}</span>
-                          <span className="text-[11px] uppercase font-mono text-emerald-400">
+                          <span
+                            className={`text-[11px] uppercase font-mono font-bold ${
+                              req.action === 'stop'
+                                ? 'text-red-400'
+                                : req.action === 'restart'
+                                ? 'text-amber-300'
+                                : 'text-emerald-400'
+                            }`}
+                          >
                             {req.action}
                           </span>
                           <span
@@ -625,7 +899,7 @@ export function FriendsAccessPage({
                       </div>
 
                       {req.status === 'pending' && (
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                           {githubConnected && canQuickStartServer && req.action === 'start' && (
                             <button
                               type="button"
@@ -637,6 +911,32 @@ export function FriendsAccessPage({
                             >
                               <Play className="w-3 h-3" />
                               <span>Start</span>
+                            </button>
+                          )}
+                          {githubConnected && canQuickStartServer && req.action === 'stop' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onQuickStopServer();
+                                void onResolveServerRequest(req.id, 'completed');
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Square className="w-3 h-3" />
+                              <span>Stop</span>
+                            </button>
+                          )}
+                          {githubConnected && canQuickStartServer && req.action === 'restart' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onQuickRestartServer();
+                                void onResolveServerRequest(req.id, 'completed');
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Restart</span>
                             </button>
                           )}
                           <button
@@ -772,17 +1072,35 @@ export function FriendsAccessPage({
           </section>
 
           <section className="lg:col-span-5 rounded-2xl bg-[#111827] border border-slate-800 p-5 space-y-4">
-            <div className="flex items-center gap-2">
-              <Send className="w-4 h-4 text-emerald-400" />
-              <h2 className="text-base font-bold text-white">Ping Main Admin</h2>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Send className="w-4 h-4 text-emerald-400" />
+                <h2 className="text-base font-bold text-white">
+                  {canFriendControlServer(myMembership?.role, myMembership?.status)
+                    ? 'Server Start & Stop Controls'
+                    : 'Ping Main Admin'}
+                </h2>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                  canFriendControlServer(myMembership?.role, myMembership?.status)
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+              >
+                {getFriendPermissionLabel(myMembership?.role ?? 'PLAYER')}
+              </span>
             </div>
-            <p className="text-xs text-slate-400">
-              Server offline? Send a live request to the Main Admin to start or restart the server.
+
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {canFriendControlServer(myMembership?.role, myMembership?.status)
+                ? 'The Main Admin granted you Start & Stop permission. Tap below to start, stop, or restart the server — the Main Admin also gets a live alert.'
+                : 'Your current permission is View IP Only. You can ping the Main Admin to start the server, or ask them to upgrade your permission to Start & Stop.'}
             </p>
 
             <div>
               <label htmlFor="friend-ping-message" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Short Message (optional)
+                Short Note (optional)
               </label>
               <input
                 id="friend-ping-message"
@@ -795,26 +1113,58 @@ export function FriendsAccessPage({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={sendingPing}
-                onClick={() => void handlePingAdmin('start')}
-                className="min-h-[42px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-4 h-4" />
-                <span>Request Start</span>
-              </button>
-              <button
-                type="button"
-                disabled={sendingPing}
-                onClick={() => void handlePingAdmin('restart')}
-                className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className="w-4 h-4" />
-                <span>Request Restart</span>
-              </button>
-            </div>
+            {canFriendControlServer(myMembership?.role, myMembership?.status) ? (
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={sendingPing}
+                  onClick={() => void handlePingAdmin('start')}
+                  className="min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-4 h-4 shrink-0" />
+                  <span>Start</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingPing}
+                  onClick={() => void handlePingAdmin('stop')}
+                  className="min-h-[44px] px-3 rounded-xl bg-red-600/90 hover:bg-red-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="w-4 h-4 shrink-0" />
+                  <span>Stop</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingPing}
+                  onClick={() => void handlePingAdmin('restart')}
+                  className="min-h-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4 shrink-0" />
+                  <span>Restart</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={sendingPing}
+                  onClick={() => void handlePingAdmin('start')}
+                  className="min-h-[42px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-4 h-4" />
+                  <span>Request Start</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingPing}
+                  onClick={() => void handlePingAdmin('restart')}
+                  className="min-h-[42px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Request Restart</span>
+                </button>
+              </div>
+            )}
 
             {serverRequests.length > 0 && (
               <div className="pt-2 border-t border-slate-800 space-y-2">
@@ -846,45 +1196,165 @@ export function FriendsAccessPage({
         </div>
       )}
 
-      {/* SIGNED-IN BUT NOT YET APPROVED / REVOKED VIEW */}
+      {/* SIGNED-IN FRIEND — REQUEST ACCESS WITH NAME & MINECRAFT ID (NO GITHUB NEEDED) */}
       {firebaseUser && !isMainAdmin && !isApprovedFriend && (
-        <section className="rounded-2xl bg-[#111827] border border-amber-500/30 p-6 max-w-xl space-y-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-              <ShieldAlert className="w-5 h-5 text-amber-400" />
+        <section className="rounded-2xl bg-[#111827] border border-slate-800 p-6 max-w-2xl space-y-5">
+          {isRevokedFriend ? (
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-500/15 border border-red-500/30 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5 text-red-400" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">Access Temporarily Paused</h2>
+                <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                  The Main Admin has paused your access to this Minecraft server. Message the Main Admin if you’d like your access restored.
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <h2 className="text-base font-bold text-white">
-                {isRevokedFriend ? 'Access Temporarily Paused' : 'Waiting for Main Admin Approval'}
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                {isRevokedFriend
-                  ? 'The Main Admin has paused your access to this Minecraft server.'
-                  : 'Send your Gmail below to the Main Admin so they can add you under Friends & Access. Once added, your live IP & Port unlock immediately.'}
-              </p>
-            </div>
-          </div>
+          ) : myAccessRequest?.status === 'pending' && !editingSentRequest ? (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                  <Clock className="w-5 h-5 text-amber-400" />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-bold text-white">Request Sent to Main Admin</h2>
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-semibold">
+                      Waiting for Allow...
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                    The Main Admin has received your request live in their app. The moment they tap <strong>Allow</strong>, your live Minecraft IP &amp; Port will unlock right here automatically.
+                  </p>
+                </div>
+              </div>
 
-          {firebaseUser.email && (
-            <div className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800 flex items-center justify-between gap-2">
-              <span className="font-mono text-xs sm:text-sm text-slate-200 truncate">{firebaseUser.email}</span>
-              <button
-                type="button"
-                onClick={() => void copyText('my-email', firebaseUser.email || '')}
-                className="min-h-[36px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                {copiedKey === 'my-email' ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy My Email</span>
-                  </>
+              <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <p className="text-slate-500 mb-0.5">Your Name</p>
+                  <p className="font-semibold text-white">{myAccessRequest.playerName}</p>
+                </div>
+                <div>
+                  <p className="text-slate-500 mb-0.5">Minecraft Player ID</p>
+                  <p className="font-mono font-semibold text-emerald-300">
+                    {myAccessRequest.minecraftId || 'Not provided'}
+                  </p>
+                </div>
+                {myAccessRequest.note && (
+                  <div className="sm:col-span-2">
+                    <p className="text-slate-500 mb-0.5">Message Sent</p>
+                    <p className="text-slate-300">{myAccessRequest.note}</p>
+                  </div>
                 )}
-              </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <span className="text-xs text-slate-500 font-mono truncate">{firebaseUser.email}</span>
+                <button
+                  type="button"
+                  onClick={() => setEditingSentRequest(true)}
+                  className="min-h-[38px] px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+                >
+                  Edit Name / Player ID
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                  <Gamepad2 className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-base font-bold text-white">Request Access from Main Admin</h2>
+                  <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                    Enter your Name and Minecraft Player ID / Gamertag below. The Main Admin will get a live notification to allow you into the server.
+                  </p>
+                </div>
+              </div>
+
+              {myAccessRequest?.status === 'rejected' && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                  Your previous request was declined. Double-check your Name or Minecraft Player ID below and send a fresh request.
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleAccessRequestSubmit(e)} className="space-y-3.5" noValidate>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label htmlFor="req-player-name" className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Your Name <span className="text-emerald-400">*</span>
+                    </label>
+                    <input
+                      id="req-player-name"
+                      type="text"
+                      value={reqPlayerName}
+                      onChange={(e) => setReqPlayerName(e.target.value)}
+                      placeholder="e.g. Rahul"
+                      maxLength={64}
+                      required
+                      className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0B0F17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm text-white placeholder:text-slate-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="req-minecraft-id" className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Minecraft Player ID / Gamertag
+                    </label>
+                    <input
+                      id="req-minecraft-id"
+                      type="text"
+                      value={reqMinecraftId}
+                      onChange={(e) => setReqMinecraftId(e.target.value)}
+                      placeholder="e.g. RahulPlayz99"
+                      maxLength={64}
+                      className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0B0F17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm font-mono text-white placeholder:text-slate-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="req-note" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Short Note for Main Admin (optional)
+                  </label>
+                  <input
+                    id="req-note"
+                    type="text"
+                    value={reqNote}
+                    onChange={(e) => setReqNote(e.target.value)}
+                    placeholder="e.g. Bhai server access allow kar de"
+                    maxLength={160}
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0B0F17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-sm text-white placeholder:text-slate-500"
+                  />
+                </div>
+
+                {reqFormError && (
+                  <p role="alert" className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl px-3 py-2">
+                    {reqFormError}
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2.5 flex-wrap pt-1">
+                  <button
+                    type="submit"
+                    disabled={submittingAccessReq}
+                    className="flex-1 sm:flex-none min-h-[44px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>{submittingAccessReq ? 'Sending Request...' : 'Send Access Request to Main Admin'}</span>
+                  </button>
+                  {editingSentRequest && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingSentRequest(false)}
+                      className="min-h-[44px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
             </div>
           )}
         </section>

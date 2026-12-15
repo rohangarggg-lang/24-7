@@ -2,8 +2,11 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   getAuth,
+  getRedirectResult,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -27,6 +30,8 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   emailToMemberKey,
+  type AccessRequestRecord,
+  type AccessRequestStatus,
   type FriendMemberRecord,
   type FriendRole,
   type FriendStatus,
@@ -62,11 +67,109 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export interface MineHostAndroidBridge {
+  isNativeApk?: () => boolean;
+  startGoogleSignIn?: () => void;
+  consumePendingAuthJson?: () => string;
+}
+
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function getNativeAndroidBridge(): MineHostAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as { MineHostAndroid?: MineHostAndroidBridge }).MineHostAndroid;
+  if (bridge && typeof bridge.startGoogleSignIn === 'function') {
+    return bridge;
+  }
+  return null;
+}
+
+export function isNativeAndroidBridgeAvailable(): boolean {
+  return getNativeAndroidBridge() !== null;
+}
+
+export function startNativeApkGoogleSignIn(): boolean {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge || typeof bridge.startGoogleSignIn !== 'function') {
+    return false;
+  }
+  bridge.startGoogleSignIn();
+  return true;
+}
+
+export function consumeNativeApkPendingAuth(): { idToken: string | null; accessToken: string | null } | null {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge || typeof bridge.consumePendingAuthJson !== 'function') {
+    return null;
+  }
+  try {
+    const raw = bridge.consumePendingAuthJson();
+    if (!raw || !raw.trim()) return null;
+    const parsed = JSON.parse(raw) as { idToken?: unknown; accessToken?: unknown };
+    const idToken = typeof parsed.idToken === 'string' && parsed.idToken.trim() ? parsed.idToken.trim() : null;
+    const accessToken =
+      typeof parsed.accessToken === 'string' && parsed.accessToken.trim() ? parsed.accessToken.trim() : null;
+    if (!idToken && !accessToken) return null;
+    return { idToken, accessToken };
+  } catch {
+    return null;
+  }
+}
+
+export async function signInWithGoogleCredentialTokens(
+  idToken: string | null,
+  accessToken: string | null,
+): Promise<User> {
+  if (!idToken && !accessToken) {
+    throw new Error('Missing Google sign-in token from browser bridge.');
+  }
+  const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+  const result = await signInWithCredential(auth, credential);
+  return result.user;
+}
+
+export async function startGooglePopupForApkBridge(): Promise<{
+  idToken: string | null;
+  accessToken: string | null;
+  email: string | null;
+  redirected?: boolean;
+}> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+    return {
+      idToken: oauthCred?.idToken ?? null,
+      accessToken: oauthCred?.accessToken ?? null,
+      email: result.user.email ?? null,
+    };
+  } catch (err) {
+    const code = (err as { code?: string })?.code ?? '';
+    if (code === 'auth/popup-blocked') {
+      await signInWithRedirect(auth, googleProvider);
+      return { idToken: null, accessToken: null, email: null, redirected: true };
+    }
+    throw err;
+  }
+}
+
+export async function checkGoogleRedirectForApkBridge(): Promise<{
+  idToken: string | null;
+  accessToken: string | null;
+  email: string | null;
+} | null> {
+  const result = await getRedirectResult(auth);
+  if (!result) return null;
+  const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+  return {
+    idToken: oauthCred?.idToken ?? null,
+    accessToken: oauthCred?.accessToken ?? null,
+    email: result.user.email ?? null,
+  };
+}
 
 export function handleFirestoreError(
   error: unknown,
@@ -426,6 +529,161 @@ export async function resolveServerActionRequest(
   try {
     await updateDoc(doc(db, 'serverRequests', requestId), {
       status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function submitAccessRequest(params: {
+  user: User;
+  id: string;
+  email: string;
+  playerName: string;
+  minecraftId: string;
+  note: string;
+}): Promise<void> {
+  const path = `accessRequests/${params.id}`;
+  const ref = doc(db, 'accessRequests', params.id);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        playerName: params.playerName,
+        minecraftId: params.minecraftId,
+        note: params.note,
+        status: 'pending',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id: params.id,
+        requesterUid: params.user.uid,
+        email: params.email,
+        playerName: params.playerName,
+        minecraftId: params.minecraftId,
+        note: params.note,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeMyAccessRequest(
+  email: string,
+  onData: (req: AccessRequestRecord | null) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const requestId = emailToMemberKey(email);
+  const path = `accessRequests/${requestId}`;
+  return onSnapshot(
+    doc(db, 'accessRequests', requestId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const d = snap.data();
+      onData({
+        id: String(d.id ?? snap.id),
+        requesterUid: String(d.requesterUid ?? ''),
+        email: String(d.email ?? email),
+        playerName: String(d.playerName ?? ''),
+        minecraftId: String(d.minecraftId ?? ''),
+        note: String(d.note ?? ''),
+        status: (d.status as AccessRequestStatus) ?? 'pending',
+        createdAtMs: timestampToMs(d.createdAt),
+        updatedAtMs: timestampToMs(d.updatedAt),
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export function subscribeAllAccessRequests(
+  onData: (requests: AccessRequestRecord[]) => void,
+  onError?: (err: Error) => void,
+): Unsubscribe {
+  const path = 'accessRequests';
+  const q = query(collection(db, path), limit(50));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: AccessRequestRecord[] = snapshot.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id ?? docSnap.id),
+          requesterUid: String(d.requesterUid ?? ''),
+          email: String(d.email ?? ''),
+          playerName: String(d.playerName ?? 'Friend'),
+          minecraftId: String(d.minecraftId ?? ''),
+          note: String(d.note ?? ''),
+          status: (d.status as AccessRequestStatus) ?? 'pending',
+          createdAtMs: timestampToMs(d.createdAt),
+          updatedAtMs: timestampToMs(d.updatedAt),
+        };
+      });
+      list.sort((a, b) => (b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export async function approveAccessRequest(params: {
+  request: AccessRequestRecord;
+  role?: FriendRole;
+  adminUser: User;
+}): Promise<void> {
+  const { request, role = 'PLAYER', adminUser } = params;
+  const noteParts = [
+    request.minecraftId ? `MC ID: ${request.minecraftId}` : '',
+    request.note ? request.note : '',
+  ].filter(Boolean);
+  const combinedNote = noteParts.join(' · ').slice(0, 160);
+
+  await addOrUpdateFriendAccess({
+    id: request.id,
+    email: request.email.trim().toLowerCase(),
+    displayName: request.playerName.trim().slice(0, 64) || 'Friend',
+    role,
+    note: combinedNote,
+    adminUser,
+  });
+
+  const path = `accessRequests/${request.id}`;
+  try {
+    await updateDoc(doc(db, 'accessRequests', request.id), {
+      status: 'approved',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function rejectAccessRequest(requestId: string): Promise<void> {
+  const path = `accessRequests/${requestId}`;
+  try {
+    await updateDoc(doc(db, 'accessRequests', requestId), {
+      status: 'rejected',
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

@@ -1,0 +1,79 @@
+name: Build MineHost Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Standalone MineHost-App.apk & Upload to GitHub Releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Exact MineHost UI Bundle for Android Assets
+        env:
+          VITE_STANDALONE_APK: "true"
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          rm -rf android-app/app/src/main/assets
+          mkdir -p android-app/app/src/main/assets
+          cp -r dist/. android-app/app/src/main/assets/
+          ls -lh android-app/app/src/main/assets
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Accept Android SDK Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Compile Self-Contained Android APK
+        working-directory: android-app
+        run: |
+          gradle :app:assembleDebug --no-daemon
+          mkdir -p ../dist-apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist-apk/MineHost-App.apk
+          ls -lh ../dist-apk/MineHost-App.apk
+
+      - name: Upload MineHost-App.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minehost-android-apk
+          path: dist-apk/MineHost-App.apk
+          retention-days: 30
+
+      - name: Upload MineHost-App.apk to GitHub Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "minehost-apk-latest" >/dev/null 2>&1; then
+            gh release upload "minehost-apk-latest" dist-apk/MineHost-App.apk --clobber
+          else
+            gh release create "minehost-apk-latest" dist-apk/MineHost-App.apk \
+              --target "${{ github.ref_name }}" \
+              --title "MineHost Android App (v4.0 Google Sign-In APK)" \
+              --notes "Self-contained MineHost Android APK v4.0 with working Google Sign-In bridge, Main Admin dashboard, Friend Start/Stop controls, and live notifications. Download MineHost-App.apk below and install on Android."
+          fi

@@ -297,11 +297,12 @@ test('deriveServerRuntimeStatus maps real GitHub Actions run and step states acc
   );
 });
 
-test('generateAndroidApkFiles produces valid Gradle project and GitHub Actions APK workflow', () => {
+test('generateAndroidApkFiles produces valid v4.0 Gradle project with Google Sign-In bridge and GitHub Actions APK workflow', () => {
   assert.equal(
     validateApkAppUrl('https://ais-pre-example.run.app/'),
     'https://ais-pre-example.run.app',
   );
+  assert.equal(validateApkAppUrl(''), 'http://localhost:41937/');
   assert.throws(() => validateApkAppUrl('ftp://bad.example.com'));
 
   const files = generateAndroidApkFiles({
@@ -312,14 +313,44 @@ test('generateAndroidApkFiles produces valid Gradle project and GitHub Actions A
   assert.ok(paths.includes(`.github/workflows/${APK_WORKFLOW_FILENAME}`));
   assert.ok(paths.includes('android-app/app/build.gradle'));
   assert.ok(paths.includes('android-app/app/src/main/java/com/minehost/app/MainActivity.java'));
+  assert.ok(paths.includes('android-app/app/src/main/java/com/minehost/app/LocalAssetServer.java'));
+  assert.ok(paths.includes('android-app/app/src/main/res/xml/network_security_config.xml'));
   assert.ok(paths.includes('android-app/app/src/main/AndroidManifest.xml'));
 
   const workflow = files.find((f) => f.path.endsWith(APK_WORKFLOW_FILENAME))?.content ?? '';
   assert.match(workflow, /gradle :app:assembleDebug/);
   assert.match(workflow, new RegExp(APK_ARTIFACT_NAME));
-  assert.match(workflow, /TARGET_APP_URL: \$\{\{ inputs\.app_url \|\| 'https:\/\/ais-pre-example\.run\.app' \}\}/);
+  assert.match(workflow, /VITE_STANDALONE_APK: "true"/);
+  assert.match(workflow, /cp -r dist\/\. android-app\/app\/src\/main\/assets\//);
+  assert.match(workflow, /gh release upload "minehost-apk-latest"/);
+  assert.match(workflow, /contents: write/);
 
   const mainJava = files.find((f) => f.path.endsWith('MainActivity.java'))?.content ?? '';
+  assert.match(mainJava, /new WebView\(this\)/);
+  assert.match(mainJava, /LocalAssetServer\.getInstance/);
+  assert.match(mainJava, /addJavascriptInterface\(new MineHostAndroidBridge\(\), "MineHostAndroid"\)/);
+  assert.match(mainJava, /startGoogleSignIn/);
+  assert.match(mainJava, /consumePendingAuthJson/);
+  assert.match(mainJava, /setDomStorageEnabled\(true\)/);
+  assert.match(mainJava, /setAcceptThirdPartyCookies/);
   assert.match(mainJava, /CustomTabsIntent/);
-  assert.match(mainJava, /BuildConfig\.MINEHOST_APP_URL/);
+
+  const serverJava = files.find((f) => f.path.endsWith('LocalAssetServer.java'))?.content ?? '';
+  assert.match(serverJava, /InetAddress\.getByName\("127\.0\.0\.1"\)/);
+  assert.match(serverJava, /__apk_auth_complete/);
+  assert.match(serverJava, /MessageDigest\.isEqual/);
+  assert.match(serverJava, /SecureRandom/);
+
+  const manifestXml = files.find((f) => f.path.endsWith('AndroidManifest.xml'))?.content ?? '';
+  assert.match(manifestXml, /android:networkSecurityConfig="@xml\/network_security_config"/);
+  assert.match(manifestXml, /android:scheme="minehost" android:host="auth-done"/);
+
+  const netSecXml = files.find((f) => f.path.endsWith('network_security_config.xml'))?.content ?? '';
+  assert.match(netSecXml, /cleartextTrafficPermitted="false"/);
+  assert.match(netSecXml, /<domain includeSubdomains="false">localhost<\/domain>/);
+
+  const appGradle = files.find((f) => f.path === 'android-app/app/build.gradle')?.content ?? '';
+  assert.match(appGradle, /versionCode 4/);
+  assert.match(appGradle, /versionName "4\.0\.0"/);
+  assert.match(appGradle, /androidx\.webkit:webkit:1\.11\.0/);
 });

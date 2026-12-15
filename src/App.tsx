@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { AlertCircle, BellRing, Check, CheckCircle2, X } from 'lucide-react';
 import { SidebarLayout } from './components/minehost/SidebarLayout';
 import { DashboardPage } from './components/minehost/DashboardPage';
 import { PerformanceOptimizerPage } from './components/minehost/PerformanceOptimizerPage';
@@ -11,11 +11,15 @@ import { WorkflowLogsPage } from './components/minehost/WorkflowLogsPage';
 import { SetupGuidePage } from './components/minehost/SetupGuidePage';
 import { OfflineIndicator } from './components/minehost/OfflineIndicator';
 import { ErrorBoundary } from './components/minehost/ErrorBoundary';
+import { ApkGitHubConnectModal } from './components/minehost/ApkGitHubConnectModal';
+import { GoogleSignInGate } from './components/minehost/GoogleSignInGate';
 import { apiFetch, isTrustedOAuthOrigin } from './lib/minehostApi';
+import { isStandaloneApkMode } from './lib/directGitHubClient';
 import {
   buildSharedServerSnapshot,
   hasSharedServerChanged,
-  isMainAdminEmail,
+  resolveAppAccessState,
+  type AccessRequestRecord,
   type FriendMemberRecord,
   type FriendRole,
   type ServerActionRequestRecord,
@@ -24,13 +28,22 @@ import {
 } from './lib/accessControl';
 import {
   addOrUpdateFriendAccess,
+  approveAccessRequest,
+  consumeNativeApkPendingAuth,
   deleteFriendAccess,
+  isNativeAndroidBridgeAvailable,
   publishSharedServerState,
+  rejectAccessRequest,
   resolveServerActionRequest,
   signInWithGoogle,
+  signInWithGoogleCredentialTokens,
   signOutFirebase,
+  startNativeApkGoogleSignIn,
+  submitAccessRequest,
   submitServerActionRequest,
+  subscribeAllAccessRequests,
   subscribeAllFriends,
+  subscribeMyAccessRequest,
   subscribeMyMembership,
   subscribeServerRequests,
   subscribeSharedServer,
@@ -55,6 +68,7 @@ const CONFIG_STORAGE_KEY = 'minehost_github_config_v2';
 const LEGACY_CONFIG_STORAGE_KEY = 'minehost_github_config_v1';
 const REPO_STORAGE_KEY = 'minehost_github_selected_repo_v1';
 const BACKUP_STORAGE_KEY = 'minehost_optimizer_backup_v1';
+const AUTO_EXEC_OPERATOR_KEY = 'minehost_auto_execute_operator_v1';
 
 const FALLBACK_CONFIG: MineHostServerConfig = {
   serverName: 'MineHost Survival SMP',
@@ -75,9 +89,9 @@ const FALLBACK_CONFIG: MineHostServerConfig = {
   spawnNpcs: true,
   levelSeed: '',
   spawnProtection: 0,
-  viewDistance: 8,
-  simulationDistance: 6,
-  motd: 'MineHost GitHub — 6GB Cracked Java + Bedrock SMP',
+  viewDistance: 6,
+  simulationDistance: 5,
+  motd: 'MineHost GitHub — Smooth Java + Bedrock SMP',
   javaPort: 25565,
   bedrockPort: 19132,
   geyserEnabled: true,
@@ -99,6 +113,7 @@ const FALLBACK_CONFIG: MineHostServerConfig = {
     'griefprevention',
     'gsit',
     'chunky',
+    'spark',
     'worldedit',
   ],
   customPluginUrls: [],
@@ -201,6 +216,32 @@ function loadStoredConfig(): MineHostServerConfig | null {
   }
 }
 
+function playNotificationChime() {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.setValueAtTime(880, now + 0.11);
+    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.32);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.33);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Audio playback blocked before user gesture
+  }
+}
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [notice, setNotice] = useState<NoticeBanner | null>(null);
@@ -218,6 +259,7 @@ export default function App() {
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [callbackUrl, setCallbackUrl] = useState('');
   const [connectingOAuth, setConnectingOAuth] = useState(false);
+  const [apkConnectModalOpen, setApkConnectModalOpen] = useState(false);
   const [user, setUser] = useState<GitHubUserProfile | null>(null);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
@@ -245,18 +287,43 @@ export default function App() {
   const [signingInGoogle, setSigningInGoogle] = useState(false);
   const [myMembership, setMyMembership] = useState<FriendMemberRecord | null>(null);
   const [friends, setFriends] = useState<FriendMemberRecord[]>([]);
+  const [accessRequests, setAccessRequests] = useState<AccessRequestRecord[]>([]);
+  const [myAccessRequest, setMyAccessRequest] = useState<AccessRequestRecord | null>(null);
   const [sharedServer, setSharedServer] = useState<SharedServerSnapshot | null>(null);
   const [serverRequests, setServerRequests] = useState<ServerActionRequestRecord[]>([]);
   const [syncingShared, setSyncingShared] = useState(false);
+  const [busyBannerReqId, setBusyBannerReqId] = useState<string | null>(null);
+  const [autoExecuteOperatorActions, setAutoExecuteOperatorActions] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTO_EXEC_OPERATOR_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return window.Notification.permission;
+  });
 
   const lastPublishedSharedRef = useRef<SharedServerSnapshot | null>(null);
+  const accessReqInitRef = useRef(false);
+  const seenAccessReqIdsRef = useRef<Set<string>>(new Set());
+  const serverReqInitRef = useRef(false);
+  const seenServerReqIdsRef = useRef<Set<string>>(new Set());
+  const autoExecutedReqIdsRef = useRef<Set<string>>(new Set());
   const popupRef = useRef<Window | null>(null);
   const popupPollRef = useRef<number | null>(null);
 
-  const isMainAdmin = Boolean(
-    firebaseUser && firebaseUser.emailVerified && isMainAdminEmail(firebaseUser.email),
-  );
+  const appAccessView = resolveAppAccessState({
+    authLoading,
+    isSignedIn: Boolean(firebaseUser),
+    email: firebaseUser?.email,
+    emailVerified: Boolean(firebaseUser?.emailVerified),
+  });
+  const isMainAdmin = appAccessView === 'main_admin';
   const isApprovedFriend = Boolean(!isMainAdmin && myMembership?.status === 'active');
+  const isFriendOnlyMode = appAccessView === 'friend_portal';
 
   const clearPopupPolling = useCallback(() => {
     if (popupPollRef.current !== null) {
@@ -490,6 +557,13 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [connected, selectedRepo?.fullName, statusData?.serverStatus, refreshServerStatus]);
 
+  // Keep non-admin friends focused strictly in the clean Friend Portal (no GitHub clutter)
+  useEffect(() => {
+    if (isFriendOnlyMode && activeSection !== 'friends') {
+      setActiveSection('friends');
+    }
+  }, [isFriendOnlyMode, activeSection]);
+
   // Subscribe to Firebase Auth state
   useEffect(() => {
     const unsub = subscribeToAuthState((nextUser) => {
@@ -498,30 +572,88 @@ export default function App() {
       if (!nextUser) {
         setMyMembership(null);
         setFriends([]);
+        setAccessRequests([]);
+        setMyAccessRequest(null);
         setSharedServer(null);
         setServerRequests([]);
         lastPublishedSharedRef.current = null;
+        accessReqInitRef.current = false;
+        seenAccessReqIdsRef.current.clear();
+        serverReqInitRef.current = false;
+        seenServerReqIdsRef.current.clear();
       }
     });
     return unsub;
   }, []);
 
-  // Subscribe to membership & friends list (gated strictly on authReady + firebaseUser)
+  // Subscribe to membership, access requests & friends list (gated strictly on authReady + firebaseUser)
   useEffect(() => {
     if (authLoading || !firebaseUser || !firebaseUser.emailVerified) return;
 
     if (isMainAdmin) {
       setMyMembership(null);
+      setMyAccessRequest(null);
       const unsubFriends = subscribeAllFriends(setFriends, (err) => {
         setNotice({ type: 'error', message: `Unable to load friends list: ${err.message}` });
       });
+      const unsubAccessReqs = subscribeAllAccessRequests(
+        (list) => {
+          const pendingNow = list.filter((r) => r.status === 'pending');
+          if (accessReqInitRef.current) {
+            const newlyArrived = pendingNow.filter((r) => !seenAccessReqIdsRef.current.has(r.id));
+            if (newlyArrived.length > 0) {
+              playNotificationChime();
+              const latest = newlyArrived[0];
+              if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+                try {
+                  new window.Notification('MineHost: New Friend Access Request', {
+                    body: `${latest.playerName}${latest.minecraftId ? ` (ID: ${latest.minecraftId})` : ''} wants to join your server.`,
+                  });
+                } catch {
+                  // Notification API unavailable in this context
+                }
+              }
+            }
+          } else {
+            accessReqInitRef.current = true;
+          }
+          seenAccessReqIdsRef.current = new Set(pendingNow.map((r) => r.id));
+          setAccessRequests(list);
+        },
+        (err) => {
+          setNotice({ type: 'error', message: `Unable to load access requests: ${err.message}` });
+        },
+      );
       const unsubShared = subscribeSharedServer((snap) => {
         setSharedServer(snap);
         if (snap) lastPublishedSharedRef.current = snap;
       });
-      const unsubReqs = subscribeServerRequests(firebaseUser.uid, true, setServerRequests);
+      const unsubReqs = subscribeServerRequests(firebaseUser.uid, true, (list) => {
+        const pendingNow = list.filter((r) => r.status === 'pending');
+        if (serverReqInitRef.current) {
+          const newlyArrived = pendingNow.filter((r) => !seenServerReqIdsRef.current.has(r.id));
+          if (newlyArrived.length > 0) {
+            playNotificationChime();
+            const latest = newlyArrived[0];
+            if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+              try {
+                new window.Notification('MineHost: Friend Server Ping', {
+                  body: `${latest.requesterName} requested server ${latest.action}: ${latest.message || ''}`,
+                });
+              } catch {
+                // Ignore
+              }
+            }
+          }
+        } else {
+          serverReqInitRef.current = true;
+        }
+        seenServerReqIdsRef.current = new Set(pendingNow.map((r) => r.id));
+        setServerRequests(list);
+      });
       return () => {
         unsubFriends();
+        unsubAccessReqs();
         unsubShared();
         unsubReqs();
       };
@@ -529,8 +661,10 @@ export default function App() {
 
     if (!firebaseUser.email) return;
     const unsubMember = subscribeMyMembership(firebaseUser.email, setMyMembership);
+    const unsubMyReq = subscribeMyAccessRequest(firebaseUser.email, setMyAccessRequest);
     return () => {
       unsubMember();
+      unsubMyReq();
     };
   }, [authLoading, firebaseUser, isMainAdmin]);
 
@@ -574,6 +708,10 @@ export default function App() {
 
   const handleConnectGitHub = async () => {
     setNotice(null);
+    if (isStandaloneApkMode()) {
+      setApkConnectModalOpen(true);
+      return;
+    }
     setConnectingOAuth(true);
     try {
       const { url } = await apiFetch<{ url: string }>('/api/auth/url');
@@ -977,7 +1115,57 @@ export default function App() {
     };
   };
 
+  const completePendingApkGoogleAuth = useCallback(async () => {
+    const pending = consumeNativeApkPendingAuth();
+    if (!pending) return;
+    setSigningInGoogle(true);
+    setNotice(null);
+    try {
+      const signedIn = await signInWithGoogleCredentialTokens(pending.idToken, pending.accessToken);
+      setNotice({
+        type: 'success',
+        message: `Signed in as ${signedIn.email || signedIn.displayName || 'Google user'}.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to complete Google sign-in in APK.',
+      });
+    } finally {
+      setSigningInGoogle(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeAndroidBridgeAvailable()) return;
+    const win = window as unknown as { __minehostCheckApkAuth?: () => void };
+    win.__minehostCheckApkAuth = () => {
+      void completePendingApkGoogleAuth();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void completePendingApkGoogleAuth();
+      }
+    };
+    window.addEventListener('focus', onVisibility);
+    document.addEventListener('visibilitychange', onVisibility);
+    void completePendingApkGoogleAuth();
+    return () => {
+      delete win.__minehostCheckApkAuth;
+      window.removeEventListener('focus', onVisibility);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [completePendingApkGoogleAuth]);
+
   const handleSignInGoogle = async () => {
+    if (isNativeAndroidBridgeAvailable()) {
+      setNotice({
+        type: 'info',
+        message: 'Choose your Google account in the browser tab that just opened — you will return to MineHost automatically.',
+      });
+      startNativeApkGoogleSignIn();
+      return;
+    }
     setSigningInGoogle(true);
     setNotice(null);
     try {
@@ -1060,15 +1248,19 @@ export default function App() {
 
   const handleSendServerRequest = async (action: ServerRequestAction, message: string) => {
     if (!firebaseUser) return;
+    const labelWithId =
+      myMembership?.note && myMembership.note.includes('MC ID:')
+        ? `${myMembership.displayName} (${myMembership.note.split('·')[0].trim()})`
+        : myMembership?.displayName || firebaseUser.displayName || 'Friend';
     await submitServerActionRequest({
       requesterUid: firebaseUser.uid,
-      requesterName: myMembership?.displayName || firebaseUser.displayName || 'Friend',
+      requesterName: labelWithId,
       action,
       message,
     });
     setNotice({
       type: 'success',
-      message: `Sent ${action} ping to the Main Admin.`,
+      message: `Sent ${action.toUpperCase()} command to the Main Admin.`,
     });
   };
 
@@ -1076,9 +1268,165 @@ export default function App() {
     await resolveServerActionRequest(requestId, status);
   };
 
-  const pendingFriendPings = isMainAdmin
-    ? serverRequests.filter((r) => r.status === 'pending').length
-    : 0;
+  const handleToggleAutoExecuteOperatorActions = (enabled: boolean) => {
+    setAutoExecuteOperatorActions(enabled);
+    try {
+      window.localStorage.setItem(AUTO_EXEC_OPERATOR_KEY, enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    setNotice({
+      type: 'info',
+      message: enabled
+        ? 'Auto-run enabled: Approved Operator Start/Stop commands will run automatically.'
+        : 'Auto-run paused: You will approve each Start/Stop command manually.',
+    });
+  };
+
+  // Auto-execute newly arriving pending Start/Stop/Restart commands when Main Admin has Auto-Run enabled & host linked
+  useEffect(() => {
+    if (!isMainAdmin || !autoExecuteOperatorActions || !connected || !selectedRepo || !workflowDeployed) {
+      return;
+    }
+    const pendingNow = serverRequests.filter(
+      (r) => r.status === 'pending' && !autoExecutedReqIdsRef.current.has(r.id),
+    );
+    if (pendingNow.length === 0) return;
+
+    const latest = pendingNow[0];
+    autoExecutedReqIdsRef.current.add(latest.id);
+
+    void (async () => {
+      try {
+        if (latest.action === 'start') {
+          await handleStartServer();
+        } else if (latest.action === 'stop') {
+          await handleStopServer();
+        } else if (latest.action === 'restart') {
+          await handleRestartServer();
+        }
+        await resolveServerActionRequest(latest.id, 'completed');
+        setNotice({
+          type: 'success',
+          message: `Auto-executed ${latest.action.toUpperCase()} requested by ${latest.requesterName}.`,
+        });
+      } catch {
+        // Leave pending if execution failed so Main Admin can retry manually
+      }
+    })();
+  }, [isMainAdmin, autoExecuteOperatorActions, connected, selectedRepo?.fullName, workflowDeployed, serverRequests]);
+
+  const handleRequestNotificationPermission = () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    void window.Notification.requestPermission().then((perm) => {
+      setNotificationPermission(perm);
+      if (perm === 'granted') {
+        playNotificationChime();
+        setNotice({
+          type: 'success',
+          message: 'Live browser/phone alerts enabled! You will be notified immediately when a friend requests access.',
+        });
+      }
+    });
+  };
+
+  const handleSubmitAccessRequest = async (params: {
+    id: string;
+    email: string;
+    playerName: string;
+    minecraftId: string;
+    note: string;
+  }) => {
+    if (!firebaseUser) return;
+    await submitAccessRequest({
+      user: firebaseUser,
+      ...params,
+    });
+    setNotice({
+      type: 'success',
+      message: 'Access request sent! The Main Admin has been notified live.',
+    });
+  };
+
+  const handleApproveAccessRequest = async (request: AccessRequestRecord, role: FriendRole = 'OPERATOR') => {
+    if (!firebaseUser || !isMainAdmin) return;
+    setBusyBannerReqId(request.id);
+    try {
+      await approveAccessRequest({
+        request,
+        role,
+        adminUser: firebaseUser,
+      });
+      setNotice({
+        type: 'success',
+        message: `Allowed ${request.playerName}${request.minecraftId ? ` (${request.minecraftId})` : ''} — their Friend Portal is now unlocked!`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to allow access request.',
+      });
+    } finally {
+      setBusyBannerReqId(null);
+    }
+  };
+
+  const handleRejectAccessRequest = async (requestId: string) => {
+    if (!firebaseUser || !isMainAdmin) return;
+    setBusyBannerReqId(requestId);
+    try {
+      await rejectAccessRequest(requestId);
+      setNotice({ type: 'info', message: 'Declined friend access request.' });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to decline access request.',
+      });
+    } finally {
+      setBusyBannerReqId(null);
+    }
+  };
+
+  const pendingAccessRequests = isMainAdmin
+    ? accessRequests.filter((r) => r.status === 'pending')
+    : [];
+  const pendingServerPings = isMainAdmin
+    ? serverRequests.filter((r) => r.status === 'pending')
+    : [];
+  const pendingFriendPings = pendingAccessRequests.length + pendingServerPings.length;
+  const latestPendingAccessReq = pendingAccessRequests[0] ?? null;
+
+  if (appAccessView === 'loading') {
+    return (
+      <ErrorBoundary>
+        <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col items-center justify-center gap-3 px-4">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+            <svg viewBox="0 0 24 24" className="w-6 h-6 text-emerald-400 animate-pulse" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
+              <path d="M12 22V12" />
+              <path d="M12 12L3 7" />
+              <path d="M12 12l9-5" />
+            </svg>
+          </div>
+          <p className="text-sm text-slate-400">Checking your Google account...</p>
+        </div>
+      </ErrorBoundary>
+    );
+  }
+
+  if (appAccessView === 'auth_gate') {
+    return (
+      <ErrorBoundary>
+        <GoogleSignInGate
+          signingIn={signingInGoogle}
+          errorMessage={notice?.type === 'error' ? notice.message : null}
+          infoMessage={notice?.type === 'info' ? notice.message : null}
+          onSignInGoogle={() => void handleSignInGoogle()}
+        />
+        <OfflineIndicator />
+      </ErrorBoundary>
+    );
+  }
 
   return (
     <ErrorBoundary>
@@ -1088,14 +1436,132 @@ export default function App() {
         connected={connected}
         connectingOAuth={connectingOAuth}
         user={user}
+        googleUser={
+          firebaseUser
+            ? {
+                displayName: firebaseUser.displayName,
+                email: firebaseUser.email,
+                photoURL: firebaseUser.photoURL,
+              }
+            : null
+        }
         selectedRepo={selectedRepo}
         serverStatus={statusData?.serverStatus ?? sharedServer?.status ?? 'offline'}
         deploying={actionBusy === 'deploy'}
         pendingFriendPings={pendingFriendPings}
+        isFriendOnlyMode={isFriendOnlyMode}
+        onOpenNotifications={() => setActiveSection('friends')}
+        onSignOutGoogle={() => void handleSignOutGoogle()}
         onConnectGitHub={() => void handleConnectGitHub()}
         onDisconnectGitHub={() => void handleDisconnectGitHub()}
         onQuickDeploy={() => void handleDeployFiles()}
       >
+      {/* GLOBAL LIVE MAIN ADMIN NOTIFICATION BANNER (1-TAP ALLOW / DENY FROM ANY PAGE) */}
+      {isMainAdmin && latestPendingAccessReq && (
+        <div
+          role="status"
+          className="mb-5 p-4 rounded-2xl bg-amber-500/12 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center justify-center shrink-0">
+              <BellRing className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-white">
+                New Access Request: <span className="text-amber-300">{latestPendingAccessReq.playerName}</span>
+                {latestPendingAccessReq.minecraftId && (
+                  <span className="ml-1.5 font-mono text-xs text-emerald-300">
+                    (ID: {latestPendingAccessReq.minecraftId})
+                  </span>
+                )}
+              </p>
+              <p className="text-xs text-slate-300 truncate">
+                {latestPendingAccessReq.email}
+                {latestPendingAccessReq.note ? ` · “${latestPendingAccessReq.note}”` : ''}
+                {pendingAccessRequests.length > 1 ? ` · +${pendingAccessRequests.length - 1} more pending` : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              disabled={busyBannerReqId === latestPendingAccessReq.id}
+              onClick={() => void handleApproveAccessRequest(latestPendingAccessReq, 'OPERATOR')}
+              className="min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{busyBannerReqId === latestPendingAccessReq.id ? 'Allowing...' : 'Allow (Start/Stop)'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busyBannerReqId === latestPendingAccessReq.id}
+              onClick={() => void handleRejectAccessRequest(latestPendingAccessReq.id)}
+              className="min-h-[38px] px-3 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 disabled:opacity-60 text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
+            >
+              Deny
+            </button>
+            {activeSection !== 'friends' && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('friends')}
+                className="min-h-[38px] px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Permissions ({pendingAccessRequests.length})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* GLOBAL LIVE FRIEND START/STOP ACTIVITY BANNER */}
+      {isMainAdmin && !latestPendingAccessReq && pendingServerPings.length > 0 && (
+        <div
+          role="status"
+          className="mb-5 p-4 rounded-2xl bg-blue-500/12 border border-blue-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-blue-500/20 border border-blue-500/40 text-blue-300 flex items-center justify-center shrink-0">
+              <BellRing className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-white">
+                Friend Server Command: <span className="text-blue-300">{pendingServerPings[0].requesterName}</span>{' '}
+                tapped <span className="uppercase font-mono text-emerald-300">{pendingServerPings[0].action}</span>
+              </p>
+              {pendingServerPings[0].message && (
+                <p className="text-xs text-slate-300 truncate">{pendingServerPings[0].message}</p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {connected && selectedRepo && workflowDeployed && (
+              <button
+                type="button"
+                onClick={() => {
+                  const req = pendingServerPings[0];
+                  if (req.action === 'start') void handleStartServer();
+                  else if (req.action === 'stop') void handleStopServer();
+                  else void handleRestartServer();
+                  void handleResolveServerRequest(req.id, 'completed');
+                }}
+                className="min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Run {pendingServerPings[0].action.toUpperCase()} Now
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleResolveServerRequest(pendingServerPings[0].id, 'dismissed')}
+              className="min-h-[38px] px-3 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {notice && (
         <div
           role={notice.type === 'error' ? 'alert' : 'status'}
@@ -1217,6 +1683,8 @@ export default function App() {
           isMainAdmin={isMainAdmin}
           myMembership={myMembership}
           friends={friends}
+          accessRequests={accessRequests}
+          myAccessRequest={myAccessRequest}
           sharedServer={sharedServer}
           serverRequests={serverRequests}
           syncingShared={syncingShared}
@@ -1224,11 +1692,16 @@ export default function App() {
           selectedRepo={selectedRepo}
           serverName={config.serverName}
           canQuickStartServer={Boolean(connected && selectedRepo && workflowDeployed)}
+          notificationPermission={notificationPermission}
+          onRequestNotificationPermission={handleRequestNotificationPermission}
           onConnectGitHub={() => void handleConnectGitHub()}
           onNotify={setNotice}
           onSignInGoogle={handleSignInGoogle}
           onSignOutGoogle={handleSignOutGoogle}
           onAddFriend={handleAddFriend}
+          onSubmitAccessRequest={handleSubmitAccessRequest}
+          onApproveAccessRequest={handleApproveAccessRequest}
+          onRejectAccessRequest={handleRejectAccessRequest}
           onChangeFriendRole={handleChangeFriendRole}
           onToggleFriendStatus={handleToggleFriendStatus}
           onRemoveFriend={handleRemoveFriend}
@@ -1236,6 +1709,10 @@ export default function App() {
           onSendServerRequest={handleSendServerRequest}
           onResolveServerRequest={handleResolveServerRequest}
           onQuickStartServer={() => void handleStartServer()}
+          onQuickStopServer={() => void handleStopServer()}
+          onQuickRestartServer={() => void handleRestartServer()}
+          autoExecuteOperatorActions={autoExecuteOperatorActions}
+          onToggleAutoExecuteOperatorActions={handleToggleAutoExecuteOperatorActions}
         />
       )}
 
@@ -1246,6 +1723,19 @@ export default function App() {
         />
       )}
       <OfflineIndicator />
+      <ApkGitHubConnectModal
+        open={apkConnectModalOpen}
+        onClose={() => setApkConnectModalOpen(false)}
+        onConnected={(profile) => {
+          setConnected(true);
+          setUser(profile);
+          setNotice({
+            type: 'success',
+            message: `Connected to GitHub as @${profile.login}. Loading your repositories & Minecraft server status...`,
+          });
+          void refreshAuthStatus();
+        }}
+      />
     </SidebarLayout>
     </ErrorBoundary>
   );

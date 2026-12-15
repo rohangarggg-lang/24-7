@@ -34,7 +34,7 @@ service cloud.firestore {
     function isBootstrappedOwner() {
       return isVerifiedUser()
         && request.auth.token.email is string
-        && request.auth.token.email in ['gargrinki2185@gmail.com', 'rohangarggg@gmail.com'];
+        && request.auth.token.email.lower() in ['gargrinki2185@gmail.com', 'rohangarggg@gmail.com'];
     }
 
     function isAdmin() {
@@ -55,6 +55,14 @@ service cloud.firestore {
         && request.auth.token.email is string
         && exists(/databases/$(database)/documents/serverMembers/$(emailToMemberKey(request.auth.token.email)))
         && get(/databases/$(database)/documents/serverMembers/$(emailToMemberKey(request.auth.token.email))).data.status == 'active';
+    }
+
+    function isActiveOperatorMember() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/serverMembers/$(emailToMemberKey(request.auth.token.email)))
+        && get(/databases/$(database)/documents/serverMembers/$(emailToMemberKey(request.auth.token.email))).data.status == 'active'
+        && get(/databases/$(database)/documents/serverMembers/$(emailToMemberKey(request.auth.token.email))).data.role in ['OPERATOR', 'ADMIN'];
     }
 
     // --- Validation Blueprints (Anti-Update-Gap) ---
@@ -157,9 +165,23 @@ service cloud.firestore {
         && isValidId(data.id) && data.id.size() <= 64
         && isValidId(data.requesterUid)
         && data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 64
-        && data.action is string && data.action in ['start', 'restart']
+        && data.action is string && data.action in ['start', 'stop', 'restart']
         && data.status is string && data.status in ['pending', 'completed', 'dismissed']
         && data.message is string && data.message.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessRequest(data) {
+      return data.keys().hasAll(['id', 'requesterUid', 'email', 'playerName', 'minecraftId', 'note', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'requesterUid', 'email', 'playerName', 'minecraftId', 'note', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() >= 3
+        && isValidId(data.requesterUid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 64
+        && data.minecraftId is string && data.minecraftId.size() <= 64
+        && data.note is string && data.note.size() <= 160
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -167,7 +189,7 @@ service cloud.firestore {
     // --- Collection: /users/{userId} (PII Isolated) ---
     match /users/{userId} {
       allow get: if isVerifiedUser() && isValidId(userId) && (isOwnerUid(userId) || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.uid == request.auth.uid);
 
       allow create: if isVerifiedUser()
         && isValidId(userId)
@@ -209,7 +231,7 @@ service cloud.firestore {
     // --- Collection: /admins/{userId} (Bootstrapped Owner Controlled) ---
     match /admins/{userId} {
       allow get: if isVerifiedUser() && isValidId(userId) && (isOwnerUid(userId) || isAdmin());
-      allow list: if isVerifiedUser() && resource.data.uid is string && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin() && request.query.limit <= 100;
 
       allow create: if isVerifiedUser()
         && isValidId(userId)
@@ -233,7 +255,7 @@ service cloud.firestore {
     // --- Collection: /providerConnections/{connectionId} (Non-Secret Metadata Only) ---
     match /providerConnections/{connectionId} {
       allow get: if isVerifiedUser() && isValidId(connectionId) && isAdmin();
-      allow list: if isVerifiedUser() && resource.data.ownerId is string && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin() && request.query.limit <= 100;
 
       allow create: if isVerifiedUser()
         && isValidId(connectionId)
@@ -260,7 +282,7 @@ service cloud.firestore {
     // --- Collection: /settings/{settingId} (Owner Control Plane Settings) ---
     match /settings/{settingId} {
       allow get: if isVerifiedUser() && isValidId(settingId) && isAdmin();
-      allow list: if isVerifiedUser() && resource.data.ownerId is string && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin() && request.query.limit <= 100;
 
       allow create: if isVerifiedUser()
         && isValidId(settingId)
@@ -290,7 +312,7 @@ service cloud.firestore {
           isAdmin()
           || (request.auth.token.email is string && memberId == emailToMemberKey(request.auth.token.email))
         );
-      allow list: if isVerifiedUser() && resource.data.email is string && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin() && request.query.limit <= 100;
 
       allow create: if isVerifiedUser()
         && isValidId(memberId)
@@ -298,7 +320,7 @@ service cloud.firestore {
         && incoming().id == memberId
         && incoming().id == emailToMemberKey(incoming().email)
         && incoming().addedByUid == request.auth.uid
-        && incoming().addedByEmail == request.auth.token.email
+        && incoming().addedByEmail.lower() == request.auth.token.email.lower()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isAdmin();
@@ -323,7 +345,7 @@ service cloud.firestore {
       allow get: if isVerifiedUser()
         && isValidId(serverId)
         && (isAdmin() || isActiveInvitedMember());
-      allow list: if isVerifiedUser() && resource.data.ownerUid is string && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin() && request.query.limit <= 100;
 
       allow create: if isVerifiedUser()
         && isValidId(serverId)
@@ -358,7 +380,8 @@ service cloud.firestore {
         && isValidId(requestId)
         && (isAdmin() || resource.data.requesterUid == request.auth.uid);
       allow list: if isVerifiedUser()
-        && (resource.data.requesterUid == request.auth.uid || isAdmin());
+        && request.query.limit <= 100
+        && (isAdmin() || resource.data.requesterUid == request.auth.uid);
 
       allow create: if isVerifiedUser()
         && isValidId(requestId)
@@ -368,7 +391,11 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isAdmin() || isActiveInvitedMember());
+        && (
+          isAdmin()
+          || (incoming().action == 'stop' && isActiveOperatorMember())
+          || (incoming().action in ['start', 'restart'] && isActiveInvitedMember())
+        );
 
       allow update: if isVerifiedUser()
         && isValidId(requestId)
@@ -383,6 +410,56 @@ service cloud.firestore {
         && isAdmin();
 
       allow delete: if isVerifiedUser() && isValidId(requestId) && isAdmin();
+    }
+
+    // --- Collection: /accessRequests/{requestId} (Friend Name/Minecraft ID Access Requests to Main Admin) ---
+    match /accessRequests/{requestId} {
+      allow get: if isVerifiedUser()
+        && isValidId(requestId)
+        && (
+          isAdmin()
+          || (request.auth.token.email is string && requestId == emailToMemberKey(request.auth.token.email))
+        );
+      allow list: if isVerifiedUser()
+        && request.query.limit <= 100
+        && (isAdmin() || resource.data.requesterUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidAccessRequest(incoming())
+        && incoming().id == requestId
+        && request.auth.token.email is string
+        && incoming().id == emailToMemberKey(request.auth.token.email)
+        && incoming().requesterUid == request.auth.uid
+        && incoming().email.lower() == request.auth.token.email.lower()
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidAccessRequest(incoming())
+        && incoming().id == existing().id
+        && incoming().requesterUid == existing().requesterUid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            existing().requesterUid == request.auth.uid
+            && existing().status != 'approved'
+            && incoming().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['playerName', 'minecraftId', 'note', 'status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(requestId)
+        && (isAdmin() || existing().requesterUid == request.auth.uid);
     }
   }
 }

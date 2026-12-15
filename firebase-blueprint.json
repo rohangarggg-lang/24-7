@@ -305,7 +305,7 @@
     },
     "ServerActionRequest": {
       "title": "ServerActionRequest",
-      "description": "Start/restart ping submitted by an approved friend for the Main Admin to act upon.",
+      "description": "Start, stop, or restart command/ping submitted by an approved friend for the Main Admin.",
       "type": "object",
       "properties": {
         "id": {
@@ -327,7 +327,7 @@
         },
         "action": {
           "type": "string",
-          "enum": ["start", "restart"]
+          "enum": ["start", "stop", "restart"]
         },
         "status": {
           "type": "string",
@@ -347,6 +347,57 @@
         }
       },
       "required": ["id", "requesterUid", "requesterName", "action", "status", "message", "createdAt", "updatedAt"]
+    },
+    "AccessRequest": {
+      "title": "AccessRequest",
+      "description": "Friend access request submitted with player name and Minecraft ID for Main Admin approval.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requesterUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "playerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "minecraftId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "requesterUid", "email", "playerName", "minecraftId", "note", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -377,6 +428,10 @@
     "/serverRequests/{requestId}": {
       "schema": { "$ref": "#/entities/ServerActionRequest" },
       "description": "Server start/restart ping requests sent by active invited friends to the Main Admin."
+    },
+    "/accessRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/AccessRequest" },
+      "description": "Friend access requests with player name and Minecraft ID awaiting Main Admin allow/deny decision."
     }
   }
 }
