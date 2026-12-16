@@ -2,8 +2,8 @@
   "runId": 49852212740,
   "provider": "pinggy",
   "javaAddress": "krpch-4-227-172-39.run.pinggy-free.link:38977",
-  "bedrockHost": "",
+  "bedrockHost": "openstrawberry.wdn.gg",
   "bedrockPort": 443,
-  "bedrockAddress": "",
-  "updatedAt": "2026-12-16T16:55:19Z"
+  "bedrockAddress": "openstrawberry.wdn.gg:443",
+  "updatedAt": "2026-12-16T16:56:41Z"
 }
