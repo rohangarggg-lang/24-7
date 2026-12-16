@@ -2,7 +2,7 @@
   "serverName": "MineHost Survival SMP",
   "serverSoftware": "paper",
   "mcVersion": "1.21.4",
-  "ramMb": 6144,
+  "ramMb": 12288,
   "maxPlayers": 10,
   "onlineMode": false,
   "difficulty": "normal",
