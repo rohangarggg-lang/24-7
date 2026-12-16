@@ -14,7 +14,7 @@ on:
       ram_mb:
         description: "JVM heap size in MB (2048-12288, auto-capped to runner RAM)"
         required: false
-        default: "12288"
+        default: "6144"
       max_minutes:
         description: "Session runtime in minutes (max 345 to shut down safely before 6h limit)"
         required: false
@@ -118,10 +118,6 @@ jobs:
           PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/chunky/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D&game_versions=%5B%221.21.4%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1)
           if [ -z "$PLUGIN_URL" ] || [ "$PLUGIN_URL" = "null" ]; then PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/chunky/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1); fi
           if [ -n "$PLUGIN_URL" ] && [ "$PLUGIN_URL" != "null" ]; then curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "$PLUGIN_URL" -o "server/plugins/Chunky.jar"; else echo "Warning: Could not resolve Modrinth JAR for Chunky"; fi
-          echo "Downloading Spark Profiler from Modrinth..."
-          PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/spark/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D&game_versions=%5B%221.21.4%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1)
-          if [ -z "$PLUGIN_URL" ] || [ "$PLUGIN_URL" = "null" ]; then PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/spark/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1); fi
-          if [ -n "$PLUGIN_URL" ] && [ "$PLUGIN_URL" != "null" ]; then curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "$PLUGIN_URL" -o "server/plugins/spark.jar"; else echo "Warning: Could not resolve Modrinth JAR for Spark Profiler"; fi
           echo "Downloading WorldEdit from Modrinth..."
           PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/worldedit/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D&game_versions=%5B%221.21.4%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1)
           if [ -z "$PLUGIN_URL" ] || [ "$PLUGIN_URL" = "null" ]; then PLUGIN_URL=$(curl -fsSL -H "User-Agent: MineHost-GitHub/1.0" "https://api.modrinth.com/v2/project/worldedit/version?loaders=%5B%22paper%22,%22spigot%22,%22bukkit%22%5D" | jq -r '.[0].files[] | select(.primary == true or (.filename | endswith(".jar"))) | .url' | head -n 1); fi
@@ -137,7 +133,7 @@ jobs:
 
       - name: Run PaperMC Server Session
         env:
-          RAM_MB: ${{ inputs.ram_mb || '12288' }}
+          RAM_MB: ${{ inputs.ram_mb || '6144' }}
           MAX_MINUTES: ${{ inputs.max_minutes || '330' }}
           PINGGY_TOKEN: ${{ secrets.PINGGY_TOKEN }}
         run: |
