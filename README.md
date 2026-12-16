@@ -4,7 +4,7 @@ Automated Minecraft Java (PaperMC) server repository generated and managed by **
 
 ## Server Specifications
 - **Software**: PaperMC 1.21.4
-- **Memory Target**: 12288 MB (within Ubuntu GitHub-hosted runner limits)
+- **Memory Target**: 6144 MB (within Ubuntu GitHub-hosted runner limits)
 - **Max Players**: 10
 - **Authentication Mode**: Cracked Java Enabled (`online-mode=false`)
 - **Bedrock Crossplay**: GeyserMC (UDP 19132) + Floodgate
