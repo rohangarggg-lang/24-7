@@ -18,8 +18,8 @@
   "spawnNpcs": true,
   "levelSeed": "",
   "spawnProtection": 0,
-  "viewDistance": 8,
-  "simulationDistance": 6,
+  "viewDistance": 6,
+  "simulationDistance": 5,
   "motd": "MineHost GitHub  6GB Cracked Java + Bedrock SMP",
   "javaPort": 25565,
   "bedrockPort": 19132,
@@ -42,7 +42,8 @@
     "griefprevention",
     "gsit",
     "chunky",
-    "worldedit"
+    "worldedit",
+    "spark"
   ],
   "customPluginUrls": [],
   "optimization": {
