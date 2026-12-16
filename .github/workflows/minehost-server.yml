@@ -14,7 +14,7 @@ on:
       ram_mb:
         description: "JVM heap size in MB (2048-12288, auto-capped to runner RAM)"
         required: false
-        default: "6144"
+        default: "12288"
       max_minutes:
         description: "Session runtime in minutes (max 345 to shut down safely before 6h limit)"
         required: false
@@ -137,7 +137,7 @@ jobs:
 
       - name: Run PaperMC Server Session
         env:
-          RAM_MB: ${{ inputs.ram_mb || '6144' }}
+          RAM_MB: ${{ inputs.ram_mb || '12288' }}
           MAX_MINUTES: ${{ inputs.max_minutes || '330' }}
           PINGGY_TOKEN: ${{ secrets.PINGGY_TOKEN }}
         run: |
@@ -318,7 +318,7 @@ jobs:
           SERVER_START_TS=$(date +%s)
           java -Xms"${SAFE_RAM}M" -Xmx"${SAFE_RAM}M" \
             -XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 \
-            -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch \
+            -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:+UseStringDeduplication \
             -XX:+ExitOnOutOfMemoryError \
             -Xlog:gc*:file=logs/gc.log:time,uptime,level,tags:filecount=3,filesize=5M \
             $AIKAR_TUNING_FLAGS \
@@ -330,6 +330,19 @@ jobs:
             $EXTRA_JVM_OPTS \
             -jar paper.jar --nogui <&3 &
           MC_PID=$!
+          cleanup_and_stop_mc() {
+            if kill -0 "$MC_PID" 2>/dev/null; then
+              echo "say [MineHost] Graceful stop signal received — saving chunks..." >&3 2>/dev/null || true
+              echo "save-all" >&3 2>/dev/null || true
+              sleep 3
+              echo "stop" >&3 2>/dev/null || true
+              for w in 1 2 3 4 5 6 7 8 9 10; do
+                if ! kill -0 "$MC_PID" 2>/dev/null; then break; fi
+                sleep 2
+              done
+            fi
+          }
+          trap "cleanup_and_stop_mc" TERM INT
           (
             num_or_null() { if printf "%s" "$1" | grep -qE "^[0-9]+(\.[0-9]+)?$"; then printf "%s" "$1"; else printf "null"; fi; }
             PREV_IO_R=0; PREV_IO_W=0; PREV_TS="$SERVER_START_TS"; SAMPLE_IDX=0
@@ -405,11 +418,15 @@ jobs:
                 if [ ! -f "../minehost-live.json" ]; then
                   jq -n --argjson runId "${{ github.run_id }}" --arg provider "pinggy" --arg updatedAt "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '{runId:$runId,provider:$provider,javaAddress:"",bedrockHost:"",bedrockPort:19132,bedrockAddress:"",updatedAt:$updatedAt}' > ../minehost-live.json
                 fi
+                WORLD_SIZE_MB=$(num_or_null "$(du -sm world world_nether world_the_end 2>/dev/null | awk '{s+=$1} END{if(s>0) print s}')")
+                REGION_COUNT=$(num_or_null "$(find world world_nether world_the_end -name "*.mca" 2>/dev/null | wc -l | tr -d "[:space:]")")
+                OS_RESERVED_MB=$((TOTAL_MEM_MB - SAFE_RAM))
                 TELEM_JSON=$(jq -n \
                   --arg collectedAt "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
                   --arg cpuModel "$CPU_MODEL" \
                   --arg javaVersion "$JAVA_VER" \
                   --arg paperBuild "${PAPER_BUILD_NAME:-paper.jar}" \
+                  --arg serverSoftware "paper" \
                   --argjson tps1m "$TPS_1M" \
                   --argjson tps5m "$TPS_5M" \
                   --argjson tps15m "$TPS_15M" \
@@ -422,12 +439,15 @@ jobs:
                   --argjson ramAllocatedMb "$(num_or_null "$SAFE_RAM")" \
                   --argjson runnerTotalRamMb "$(num_or_null "$TOTAL_MEM_MB")" \
                   --argjson runnerAvailableRamMb "$(num_or_null "$AVAIL_NOW_MB")" \
+                  --argjson osReservedMb "$(num_or_null "$OS_RESERVED_MB")" \
                   --argjson gcYoungCount "$GC_YGC" \
                   --argjson gcFullCount "$GC_FGC" \
                   --argjson gcTotalPauseSec "$GC_GCT" \
                   --argjson gcAvgPauseMs "$GC_AVG_MS" \
                   --argjson playerCount "$P_ONLINE" \
                   --argjson maxPlayers "$P_MAX" \
+                  --argjson worldSizeMb "$WORLD_SIZE_MB" \
+                  --argjson regionCount "$REGION_COUNT" \
                   --argjson diskReadKbPerSec "$DISK_R_KBS" \
                   --argjson diskWriteKbPerSec "$DISK_W_KBS" \
                   --argjson uptimeSeconds "$UPTIME_SEC" \
@@ -435,7 +455,7 @@ jobs:
                   --argjson movementCorrectionCount "$MOVE_CORR" \
                   --argjson dnsMs "$NET_DNS_MS" \
                   --argjson tcpRttMs "$NET_TCP_MS" \
-                  '{collectedAt:$collectedAt,cpuModel:$cpuModel,javaVersion:$javaVersion,paperBuild:$paperBuild,tps1m:$tps1m,tps5m:$tps5m,tps15m:$tps15m,msptAvg:$msptAvg,msptMax:$msptMax,cpuUsagePct:$cpuUsagePct,cpuCores:$cpuCores,loadAvg1m:$loadAvg1m,ramUsedMb:$ramUsedMb,ramAllocatedMb:$ramAllocatedMb,runnerTotalRamMb:$runnerTotalRamMb,runnerAvailableRamMb:$runnerAvailableRamMb,ramAllocationVerified:true,gcYoungCount:$gcYoungCount,gcFullCount:$gcFullCount,gcTotalPauseSec:$gcTotalPauseSec,gcAvgPauseMs:$gcAvgPauseMs,playerCount:$playerCount,maxPlayers:$maxPlayers,entityCount:null,loadedChunks:null,diskReadKbPerSec:$diskReadKbPerSec,diskWriteKbPerSec:$diskWriteKbPerSec,uptimeSeconds:$uptimeSeconds,lagSpikeCount:$lagSpikeCount,movementCorrectionCount:$movementCorrectionCount,pluginWarnings:[],networkProbe:{target:"agent.warden.cloud:443",dnsMs:$dnsMs,tcpRttMs:$tcpRttMs,jitterMs:null,packetLossPct:0}}')
+                  '{collectedAt:$collectedAt,cpuModel:$cpuModel,javaVersion:$javaVersion,paperBuild:$paperBuild,serverSoftware:$serverSoftware,tps1m:$tps1m,tps5m:$tps5m,tps15m:$tps15m,msptAvg:$msptAvg,msptMax:$msptMax,cpuUsagePct:$cpuUsagePct,cpuCores:$cpuCores,loadAvg1m:$loadAvg1m,ramUsedMb:$ramUsedMb,ramAllocatedMb:$ramAllocatedMb,runnerTotalRamMb:$runnerTotalRamMb,runnerAvailableRamMb:$runnerAvailableRamMb,osReservedMb:$osReservedMb,ramAllocationVerified:true,gcYoungCount:$gcYoungCount,gcFullCount:$gcFullCount,gcTotalPauseSec:$gcTotalPauseSec,gcAvgPauseMs:$gcAvgPauseMs,playerCount:$playerCount,maxPlayers:$maxPlayers,entityCount:null,loadedChunks:null,worldSizeMb:$worldSizeMb,regionCount:$regionCount,diskReadKbPerSec:$diskReadKbPerSec,diskWriteKbPerSec:$diskWriteKbPerSec,uptimeSeconds:$uptimeSeconds,lagSpikeCount:$lagSpikeCount,movementCorrectionCount:$movementCorrectionCount,pluginWarnings:[],networkProbe:{target:"agent.warden.cloud:443",dnsMs:$dnsMs,tcpRttMs:$tcpRttMs,jitterMs:null,packetLossPct:0}}')
                 jq --argjson tail "$TAIL_JSON" --arg ports "$PORTS_LINE" --argjson telem "$TELEM_JSON" --arg ts "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '. + {consoleTail: $tail, listeningPorts: $ports, telemetry: $telem, updatedAt: $ts}' ../minehost-live.json > ../minehost-live.tmp && mv ../minehost-live.tmp ../minehost-live.json
                 (cd .. && git config user.name "minehost-bot" && git config user.email "minehost-bot@users.noreply.github.com" && git add minehost-live.json && git commit -m "chore(minehost): update live telemetry snapshot [skip ci]" && git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push origin HEAD:"${GITHUB_REF_NAME}") >/dev/null 2>&1 || true
               fi
@@ -471,7 +491,8 @@ jobs:
           done
           if [ -n "$TARGETS" ]; then
             tar -czf ../world-backup.tar.gz $TARGETS
-            echo "Created world-backup.tar.gz ($(du -h ../world-backup.tar.gz | cut -f1))"
+            tar -tzf ../world-backup.tar.gz >/dev/null
+            echo "Verified world-backup.tar.gz ($(du -h ../world-backup.tar.gz | cut -f1))"
           else
             echo "No world directory generated in this run."
           fi
