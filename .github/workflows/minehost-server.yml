@@ -14,7 +14,7 @@ on:
       ram_mb:
         description: "JVM heap size in MB (2048-12288, auto-capped to runner RAM)"
         required: false
-        default: "6144"
+        default: "12288"
       max_minutes:
         description: "Session runtime in minutes (max 345 to shut down safely before 6h limit)"
         required: false
@@ -137,7 +137,7 @@ jobs:
 
       - name: Run PaperMC Server Session
         env:
-          RAM_MB: ${{ inputs.ram_mb || '6144' }}
+          RAM_MB: ${{ inputs.ram_mb || '12288' }}
           MAX_MINUTES: ${{ inputs.max_minutes || '330' }}
           PINGGY_TOKEN: ${{ secrets.PINGGY_TOKEN }}
         run: |
