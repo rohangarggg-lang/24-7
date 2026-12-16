@@ -1,9 +1,10 @@
 {
-  "id": "bkp-1797356413143",
-  "createdAt": "2026-12-15T17:40:13.143Z",
+  "id": "bkp-1797439555462",
+  "createdAt": "2026-12-16T16:45:55.462Z",
   "reason": "4-player low-lag PaperMC + JVM optimization",
   "config": {
     "serverName": "MineHost Survival SMP",
+    "serverSoftware": "paper",
     "mcVersion": "1.21.4",
     "ramMb": 6144,
     "maxPlayers": 10,
